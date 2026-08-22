@@ -1,0 +1,203 @@
+import streamlit as st
+import pandas as pd
+import plotly.express as px
+import datetime
+
+# Sayfa ayarları
+st.set_page_config(page_title="Mahsuplaşma & Karlılık Analizi", layout="wide")
+st.title("⚡ Gerçekçi Mahsuplaşma ve Karlılık Paneli")
+
+st.markdown("""
+Bu panel güncel mahsuplaşma yasasına göre çalışır. Excel dosyalarınız hafızaya (Cache) alınır, filtrelemeler hızlıdır.
+Finansal etkisi olmayan "Tam Dengede" ve "İşlem Yok" durumları gizlenmiştir.
+""")
+
+# --- YAN MENÜ (FİNANSAL AYARLAR) ---
+st.sidebar.header("💰 Finansal Parametreler")
+alis_fiyati = st.sidebar.number_input("Elektrik Alış Fiyatı (TL/kWh)", value=5.00, step=0.10)
+satis_fiyati = st.sidebar.number_input("Elektrik Satış Fiyatı (TL/kWh)", value=3.45, step=0.10)
+dagitim_bedeli = st.sidebar.number_input("Dağıtım Bedeli (TL/kWh)", value=0.49, step=0.01)
+
+# Ay Sözlükleri (Aylık Kırılım İçin)
+ay_sozluk = {1:"Ocak", 2:"Şubat", 3:"Mart", 4:"Nisan", 5:"Mayıs", 6:"Haziran", 7:"Temmuz", 8:"Ağustos", 9:"Eylül", 10:"Ekim", 11:"Kasım", 12:"Aralık"}
+ters_ay_sozluk = {v: k for k, v in ay_sozluk.items()}
+
+# --- VERİYİ HAFIZAYA ALMA FONKSİYONU ---
+@st.cache_data
+def veriyi_oku_ve_hazirla(yuklenen_dosyalar):
+    df_list = []
+    for file in yuklenen_dosyalar:
+        file.seek(0)
+        temp_df = pd.read_excel(file)
+        df_list.append(temp_df)
+    
+    df = pd.concat(df_list, ignore_index=True)
+    
+    df['Tarih'] = pd.to_datetime(df['Tarih'], dayfirst=True)
+    df['Yıl'] = df['Tarih'].dt.year
+    df['Ay_No'] = df['Tarih'].dt.month
+    df['Gün'] = df['Tarih'].dt.date
+    df['Saat'] = df['Tarih'].dt.hour
+    df['Net Fark'] = df['Üretim'] - df['Tüketim']
+    return df
+
+# ÇOKLU DOSYA YÜKLEME ALANI
+uploaded_files = st.file_uploader("Lütfen Excel dosyalarınızı yükleyin", type=["xlsx", "xls"], accept_multiple_files=True)
+
+if uploaded_files:
+    df = veriyi_oku_ve_hazirla(uploaded_files)
+    
+    # --- FİNANSAL MAHSUPLAŞMA ALGORİTMASI ---
+    def hesapla(row):
+        u = row['Üretim']
+        t = row['Tüketim']
+        
+        if t == 0 and u > 0: 
+            return pd.Series(["Bedelsiz Verilen (Zarar)", u * alis_fiyati, 0.0])
+        elif u == 0 and t > 0: 
+            return pd.Series(["Sadece Tüketim", t * alis_fiyati, 0.0])
+        elif u > 0 and t > 0: 
+            if u > t:
+                return pd.Series(["Net Üretim (Satış Var)", 0.0, (u - t) * (satis_fiyati - dagitim_bedeli)])
+            elif t > u:
+                return pd.Series(["Net Tüketim (Alım Var)", (t - u) * alis_fiyati, 0.0])
+            else:
+                return pd.Series(["Tam Dengede", 0.0, 0.0])
+        else: 
+            return pd.Series(["İşlem Yok", 0.0, 0.0])
+
+    df[['Durum', 'Zarar (TL)', 'Kar (TL)']] = df.apply(hesapla, axis=1)
+    
+    # İSTENMEYEN DURUMLARI TAMAMEN VERİDEN SİLİYORUZ
+    df = df[~df['Durum'].isin(["Tam Dengede", "İşlem Yok"])]
+    
+    # --- YAN MENÜ (TAKVİM VE DURUM FİLTRELERİ) ---
+    st.sidebar.markdown("---")
+    st.sidebar.header("🗓️ Tarih ve Durum Filtreleri")
+    
+    min_tarih = df['Gün'].min()
+    max_tarih = df['Gün'].max()
+    
+    secilen_tarihler = st.sidebar.date_input(
+        "Hangi Tarih Aralığını Görmek İstiyorsunuz?",
+        value=(min_tarih, max_tarih),
+        min_value=min_tarih,
+        max_value=max_tarih,
+        help="Tek bir günü görmek için başlangıç ve bitiş olarak aynı güne iki kere tıklayın."
+    )
+    
+    st.sidebar.markdown("---")
+    durumlar = df['Durum'].unique().tolist()
+    secilen_durumlar = st.sidebar.multiselect(
+        "⚡ Durum Seçiniz:", 
+        durumlar, 
+        default=durumlar
+    )
+    
+    st.sidebar.markdown("---")
+    zaman_kirilimi = st.sidebar.radio("📈 Grafik Kırılımı", ["Saatlik Detay", "Günlük Toplam", "Aylık Toplam", "Yıllık Toplam"])
+    
+    # Veriyi Filtrele (Takvim Mantığına Göre)
+    if len(secilen_tarihler) == 2:
+        baslangic_tarihi, bitis_tarihi = secilen_tarihler
+    else:
+        baslangic_tarihi = secilen_tarihler[0]
+        bitis_tarihi = secilen_tarihler[0]
+
+    filtrelenmis_df = df[
+        (df['Gün'] >= baslangic_tarihi) & 
+        (df['Gün'] <= bitis_tarihi) & 
+        (df['Durum'].isin(secilen_durumlar))
+    ]
+    
+    # PASTEL VE TATLI RENK PALETİ
+    renkler = {
+        "Bedelsiz Verilen (Zarar)": "#FF6B6B", # Tatlı Mercan/Kırmızı
+        "Sadece Tüketim": "#FF9F1C",           # Tatlı Turuncu
+        "Net Tüketim (Alım Var)": "#FFBF69",   # Soft Açık Turuncu/Sarımsı
+        "Net Üretim (Satış Var)": "#2EC4B6"    # Soft Nane Yeşili
+    }
+
+    if not filtrelenmis_df.empty:
+        
+        # --- FİNANSAL ÖZET KARTLARI ---
+        st.markdown("---")
+        st.subheader("💳 Seçili Dönem İçin Finansal Özet")
+        
+        toplam_zarar = filtrelenmis_df['Zarar (TL)'].sum()
+        toplam_kar = filtrelenmis_df['Kar (TL)'].sum()
+        net_bilanco = toplam_kar - toplam_zarar
+        
+        col1, col2, col3 = st.columns(3)
+        col1.metric(label="❌ Toplam Elektrik Gideri + Çöpe Giden", value=f"{toplam_zarar:,.2f} ₺")
+        col2.metric(label="✅ Toplam Satış Geliri (Kar)", value=f"{toplam_kar:,.2f} ₺")
+        
+        if net_bilanco > 0:
+            col3.metric(label="🏦 Net Bilanço (Kar/Zarar Durumu)", value=f"+ {net_bilanco:,.2f} ₺", delta="Kardasınız", delta_color="normal")
+        else:
+            col3.metric(label="🏦 Net Bilanço (Kar/Zarar Durumu)", value=f"{net_bilanco:,.2f} ₺", delta="Zarardasınız", delta_color="inverse")
+        st.markdown("---")
+        
+        # --- GRUPLAMA VE GRAFİK ---
+        if zaman_kirilimi == "Yıllık Toplam":
+            grup_df = filtrelenmis_df.groupby(['Yıl', 'Durum'])[['Üretim', 'Tüketim', 'Net Fark', 'Zarar (TL)', 'Kar (TL)']].sum().reset_index()
+            grup_df['Gösterim Ekseni'] = grup_df['Yıl'].astype(str)
+            baslik = "Yıllık Toplam Net Değişim"
+        elif zaman_kirilimi == "Aylık Toplam":
+            grup_df = filtrelenmis_df.groupby(['Yıl', 'Ay_No', 'Durum'])[['Üretim', 'Tüketim', 'Net Fark', 'Zarar (TL)', 'Kar (TL)']].sum().reset_index()
+            grup_df['Gösterim Ekseni'] = grup_df['Yıl'].astype(str) + " - " + grup_df['Ay_No'].map(ay_sozluk)
+            baslik = "Aylık Toplam Net Değişim"
+        elif zaman_kirilimi == "Günlük Toplam":
+            grup_df = filtrelenmis_df.groupby(['Gün', 'Durum'])[['Üretim', 'Tüketim', 'Net Fark', 'Zarar (TL)', 'Kar (TL)']].sum().reset_index()
+            grup_df['Gösterim Ekseni'] = grup_df['Gün'].astype(str)
+            baslik = "Günlük Toplam Net Değişim"
+        else:
+            grup_df = filtrelenmis_df.copy()
+            grup_df['Gösterim Ekseni'] = grup_df['Tarih']
+            baslik = "Saatlik Net Değişim"
+
+        st.subheader(f"📊 {baslik}")
+        st.caption("Detayları görmek için grafikteki çubuklara tıklayabilirsiniz.")
+        
+        fig = px.bar(
+            grup_df, 
+            x='Gösterim Ekseni', 
+            y='Net Fark', 
+            color='Durum',
+            hover_data=['Üretim', 'Tüketim', 'Net Fark', 'Zarar (TL)', 'Kar (TL)'],
+            color_discrete_map=renkler
+        )
+        
+        secim = st.plotly_chart(fig, use_container_width=True, on_select="rerun", selection_mode="points")
+        
+        # --- TIKLANAN ÇUBUĞA GÖRE ALT DETAY GRAFİĞİ ---
+        if secim and len(secim.selection.points) > 0 and zaman_kirilimi != "Saatlik Detay":
+            tiklanan_deger = secim.selection.points[0]["x"]
+            st.markdown("---")
+            st.subheader(f"🔎 {tiklanan_deger} Dönemi İçin Saatlik Detaylar")
+            
+            if zaman_kirilimi == "Günlük Toplam":
+                detay_df = filtrelenmis_df[filtrelenmis_df['Gün'].astype(str) == str(tiklanan_deger)]
+            elif zaman_kirilimi == "Aylık Toplam":
+                y = int(str(tiklanan_deger).split(" - ")[0])
+                ay_str = str(tiklanan_deger).split(" - ")[1]
+                a = ters_ay_sozluk[ay_str]
+                detay_df = filtrelenmis_df[(filtrelenmis_df['Yıl'] == y) & (filtrelenmis_df['Ay_No'] == a)]
+            elif zaman_kirilimi == "Yıllık Toplam":
+                detay_df = filtrelenmis_df[filtrelenmis_df['Yıl'] == int(tiklanan_deger)]
+            else:
+                detay_df = pd.DataFrame()
+            
+            if not detay_df.empty:
+                fig_detay = px.bar(
+                    detay_df, x='Tarih', y='Net Fark', color='Durum',
+                    hover_data=['Saat', 'Üretim', 'Tüketim', 'Net Fark', 'Zarar (TL)', 'Kar (TL)'],
+                    color_discrete_map=renkler
+                )
+                st.plotly_chart(fig_detay, use_container_width=True)
+                st.dataframe(detay_df[['Tarih', 'Saat', 'Üretim', 'Tüketim', 'Net Fark', 'Durum', 'Zarar (TL)', 'Kar (TL)']].sort_values(by="Tarih"))
+
+    else:
+        st.warning("Seçili filtrelere uygun veri bulunamadı.")
+else:
+    st.info("👆 Lütfen analiz etmek istediğiniz Excel dosyalarını yukarıdan yükleyin.")
